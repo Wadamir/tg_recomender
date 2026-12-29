@@ -7,7 +7,7 @@ import signal
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from .core import APIError, Groq, post_json, validate_input
+from .core import APIError, Groq, api_hint, post_json, validate_input
 from .store import Store
 
 LOG = logging.getLogger("ayla")
@@ -39,7 +39,8 @@ class Config:
         if model not in {"openai/gpt-oss-120b","openai/gpt-oss-20b"}:
             raise ValueError("Pilot only supports configured GPT-OSS models")
         def bounded(k,d,low,high):
-            x=int(e.get(k,d))
+            try:x=int(e.get(k,d))
+            except (TypeError,ValueError):raise ValueError(f"{k} must be an integer") from None
             if not low<=x<=high:raise ValueError(f"{k} must be {low}–{high}")
             return x
         return cls(token,key,invite,model,
@@ -169,18 +170,48 @@ class Bot:
         except APIError as ex:
             if ex.status==429:message="Бесплатная квота или частота запросов временно исчерпана. Попробуй позже."
             else:message="Пока не удалось получить ответ от модели. Попробуй позже."
-            LOG.warning("model_request_failed status=%s",ex.status)
+            LOG.warning("model_request_failed status=%s reason=%s",ex.status,api_hint(ex.status))
             self.tg.send(uid,message);return
         except ValueError:
             self.tg.send(uid,"Не удалось собрать корректную подборку. Попробуй уточнить названия или /again.")
             return
         self.store.present(uid,[w.id for w,_ in items])
         self.tg.send(uid,text,keyboard)
+    def preflight(self):
+        """Read-only provider checks. Never poll, send, or run inference here."""
+        failed=False
+        try:
+            identity=self.tg.call("getMe")
+            if not isinstance(identity,dict) or identity.get("is_bot") is not True:
+                LOG.error("preflight telegram_identity=FAIL not_a_bot")
+                failed=True
+            else:
+                LOG.info("preflight telegram_identity=OK")
+                hook=self.tg.call("getWebhookInfo")
+                if not isinstance(hook,dict) or not isinstance(hook.get("url"),str):
+                    LOG.error("preflight telegram_webhook=FAIL invalid_response")
+                    failed=True
+                elif hook["url"]:
+                    LOG.error("preflight telegram_webhook=FAIL existing_webhook")
+                    failed=True
+                else:LOG.info("preflight telegram_webhook=OK none")
+        except APIError as ex:
+            LOG.error("preflight telegram=FAIL status=%s reason=%s",ex.status,api_hint(ex.status))
+            failed=True
+        try:
+            if self.llm.check_available():
+                LOG.info("preflight groq=OK configured_model_listed")
+            else:
+                LOG.error("preflight groq=FAIL configured_model_not_listed")
+                failed=True
+        except APIError as ex:
+            LOG.error("preflight groq=FAIL status=%s reason=%s",ex.status,api_hint(ex.status))
+            failed=True
+        if failed:raise RuntimeError("Preflight failed; bot not started")
+        LOG.info("preflight=OK (provider metadata only; no inference)")
+
     def run(self):
-        identity=self.tg.call("getMe")
-        if not isinstance(identity,dict) or not identity.get("is_bot"):raise RuntimeError("Not a bot token")
-        hook=self.tg.call("getWebhookInfo")
-        if hook and hook.get("url"):raise RuntimeError("Existing webhook configured; stop old service before migration")
+        self.preflight()
         LOG.info("Bot started; private pilot mode; no incoming ports")
         running=True
         def stop(*_):
@@ -198,15 +229,15 @@ class Bot:
                     try:self.handle(upd)
                     except APIError as e:
                         # Sending may have succeeded; never retry the same update blindly.
-                        LOG.warning("update_failed status=%s",e.status)
-                    except Exception:
-                        LOG.error("update_failed: unexpected internal error")
+                        LOG.warning("update_failed status=%s reason=%s",e.status,api_hint(e.status))
+                    except Exception as e:
+                        LOG.error("update_failed: internal_error type=%s",type(e).__name__)
             except APIError as e:
                 if e.status in {401,403,409}:raise RuntimeError(f"Telegram authorization or competing worker ({e.status})") from None
-                LOG.warning("poll_failed status=%s",e.status);time.sleep(backoff);backoff=min(backoff*2,60)
+                LOG.warning("poll_failed status=%s reason=%s",e.status,api_hint(e.status));time.sleep(backoff);backoff=min(backoff*2,60)
         LOG.info("Bot stopped")
 
-def main(check=False):
+def main(check=False,preflight=False):
     cfg=Config.from_env()
     # Do not log secrets or model payloads.
     Path(cfg.db).parent.mkdir(parents=True,exist_ok=True)
@@ -215,5 +246,8 @@ def main(check=False):
         if check:
             print("Configuration and database OK (no network requests)")
             return
-        Bot(cfg,s,Telegram(cfg.telegram_token),Groq(cfg.groq_key,cfg.model)).run()
+        LOG.info("preflight configuration=OK database=OK")
+        bot=Bot(cfg,s,Telegram(cfg.telegram_token),Groq(cfg.groq_key,cfg.model))
+        if preflight:bot.preflight()
+        else:bot.run()
     finally:s.close()

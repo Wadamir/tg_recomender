@@ -8,15 +8,36 @@ import urllib.error
 
 class APIError(Exception):
     def __init__(self, status=0):
-        self.status = status
-        super().__init__(f"API request failed ({status})")
+        self.status = status if type(status) is int and 100 <= status <= 599 else 0
+        super().__init__(f"API request failed ({self.status})")
+
+def api_hint(status):
+    return {0:"network_or_invalid_response",401:"unauthorized_check_credentials",403:"forbidden_check_provider_access",404:"resource_not_found",409:"conflict_check_competing_worker",429:"rate_or_quota_limit"}.get(status,"provider_error")
 
 def post_json(url, payload, headers=None, timeout=40):
     req = urllib.request.Request(url, data=json.dumps(payload, ensure_ascii=False).encode(),
         headers={"Content-Type": "application/json", **(headers or {})}, method="POST")
     try:
         # Never log the request URL (Telegram URLs include tokens) or body.
-        with urllib.request.urlopen(req, timeout=timeout) as response:
+        opener = urllib.request.build_opener(_NoRedirect())
+        with opener.open(req, timeout=timeout) as response:
+            return json.loads(response.read(2_000_000))
+    except urllib.error.HTTPError as ex:
+        raise APIError(ex.code) from None
+    except (OSError, ValueError):
+        raise APIError(0) from None
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+def get_models_json(headers, timeout=15):
+    """One read-only model-list call; never log URL, headers or response body."""
+    req = urllib.request.Request("https://api.groq.com/openai/v1/models", headers=headers)
+    try:
+        opener = urllib.request.build_opener(_NoRedirect())
+        with opener.open(req, timeout=timeout) as response:
             return json.loads(response.read(2_000_000))
     except urllib.error.HTTPError as ex:
         raise APIError(ex.code) from None
@@ -90,8 +111,14 @@ def validate_response(raw, available):
     return taste.strip(),out
 
 class Groq:
-    def __init__(self,key,model="openai/gpt-oss-120b",post=post_json):
-        self.key=key;self.model=model;self.post=post
+    def __init__(self,key,model="openai/gpt-oss-120b",post=post_json,get_models=get_models_json):
+        self.key=key;self.model=model;self.post=post;self.get_models=get_models
+    def check_available(self):
+        result = self.get_models({"Authorization":"Bearer "+self.key}, timeout=15)
+        models = result.get("data") if isinstance(result,dict) else None
+        if not isinstance(models,list):
+            raise APIError(0)
+        return any(isinstance(item,dict) and item.get("id")==self.model for item in models)
     def recommend(self,favourites,feedback):
         favourites=validate_input(favourites)
         available=candidates(favourites,feedback)

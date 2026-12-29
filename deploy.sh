@@ -14,6 +14,6 @@ chmod 600 .env
 docker compose config --quiet
 docker compose build
 docker compose run --rm --no-deps recommends python -m unittest discover -s tests -v
-docker compose run --rm --no-deps recommends python -m ayla --check-config
+docker compose run --rm --no-deps recommends python -m ayla --preflight
 docker compose up -d
 docker compose ps
